@@ -51,13 +51,9 @@
 #define GREEN        RGB(74, 222, 128)
 #define RED          RGB(248, 113, 113)
 #define DIVIDER      RGB(36, 36, 46)
-
-/* ---- layout in 96-dpi units ---- */
 #define WIN_W     480
 #define WIN_H     468
 #define TITLE_H   52
-
-/* Replace with the repository URL when the project repo is published/known. */
 #define PROJECT_GITHUB_URL L"https://github.com/Kryzexx/Aula-Tweak"
 
 #define CARD_X    20
@@ -98,10 +94,8 @@
 
 static UINT mods[4], keys[4], keys2[4], dpi = 96;
 static int recording = -1, active = -1, connected = 0;
-static int view = 0;                         /* 0 main, 1 settings */
+static int view = 0;                       
 static int hover_kind = 0, hover_idx = -1;
-/* hover kinds: 0 none, 1 chip, 2 btn, 3 reset, 4 gear,
-   5 row1, 6 row2, 7 back, 8 info, 9 min, 10 close, 11 GitHub, 12 tray icon */
 static BOOL notify_on = TRUE, startup_on = FALSE, tray_icon_on = TRUE;
 static BOOL tray_added = FALSE, tip_show = FALSE;
 static USHORT vendor = 0x1CA2;
@@ -170,6 +164,7 @@ static BOOL io(HANDLE h, BYTE *buf, BOOL write, DWORD ms) {
             ok = GetOverlappedResult(h, &o, &n, FALSE);
         } else {
             /* Reap the cancelled operation before its stack OVERLAPPED goes away. */
+            // this mfer bugged out 3000 times 
             CancelIoEx(h, &o);
             GetOverlappedResult(h, &o, &n, TRUE);
             ok = FALSE;
@@ -217,6 +212,19 @@ static void save_settings(void) {
     WritePrivateProfileStringW(L"settings", L"tray_icon", v, ini);
 }
 
+#define APPROVED_KEY L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run"
+
+static BOOL startup_disabled(void) {
+    HKEY k; BOOL off = FALSE;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, APPROVED_KEY, 0, KEY_READ, &k) == ERROR_SUCCESS) {
+        BYTE data[32]; DWORD sz = sizeof data, type = 0;
+        if (RegQueryValueExW(k, L"AULASwitch", NULL, &type, data, &sz) == ERROR_SUCCESS && type == REG_BINARY && sz)
+            off = data[0] & 1;               /* odd first byte = disabled */
+        RegCloseKey(k);
+    }
+    return off;
+}
+
 static BOOL get_startup(void) {
     HKEY k; BOOL on = FALSE;
     if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Run", 0, KEY_READ, &k) == ERROR_SUCCESS) {
@@ -225,7 +233,7 @@ static BOOL get_startup(void) {
             on = TRUE;
         RegCloseKey(k);
     }
-    return on;
+    return on && !startup_disabled();
 }
 
 static BOOL set_startup(BOOL on) {
@@ -239,8 +247,6 @@ static BOOL set_startup(BOOL on) {
         DWORD len = GetModuleFileNameW(NULL, exe, (DWORD)(sizeof exe / sizeof exe[0]));
         int written = -1;
         if (len && len < (DWORD)(sizeof exe / sizeof exe[0])) {
-            /* With a tray icon, start hidden in the notification area. Without one,
-               start normally so the app is never launched invisibly. */
             written = tray_icon_on
                 ? swprintf(val, 1040, L"\"%ls\" --tray", exe)
                 : swprintf(val, 1040, L"\"%ls\"", exe);
@@ -251,6 +257,10 @@ static BOOL set_startup(BOOL on) {
             ok = RegSetValueExW(k, L"AULASwitch", 0, REG_SZ, (const BYTE *)val,
                                 (DWORD)((wcslen(val) + 1) * sizeof(wchar_t))) == ERROR_SUCCESS;
         }
+        if (ok) {
+            LONG result = RegDeleteKeyValueW(HKEY_CURRENT_USER, APPROVED_KEY, L"AULASwitch");
+            ok = result == ERROR_SUCCESS || result == ERROR_FILE_NOT_FOUND;
+        }
     } else {
         LONG result = RegDeleteValueW(k, L"AULASwitch");
         ok = result == ERROR_SUCCESS || result == ERROR_FILE_NOT_FOUND;
@@ -259,8 +269,6 @@ static BOOL set_startup(BOOL on) {
     RegCloseKey(k);
     return ok;
 }
-
-/* ---- tray / status ---- */
 static void update_tray(HWND w) {
     if (!tray_added) return;
     if (!connected) wcscpy(tray.szTip, L"AULA Switch \x2014 not connected");
@@ -311,7 +319,6 @@ static void unregister_all(HWND w) {
 static BOOL register_all(HWND w) {
     BOOL ok = TRUE;
     for (int i = 0; i < 4; i++) {
-        /* RegisterHotKey handles modifier + one key. Two-key chords are handled by rec_proc. */
         if (keys[i] && !keys2[i] &&
             !RegisterHotKey(w, i, mods[i] | MOD_NOREPEAT, keys[i])) {
             swprintf(status, 160, L"Profile %d hotkey is used by another app", i + 1);
@@ -372,7 +379,6 @@ static UINT current_modifiers(void) {
     return mask;
 }
 
-/* The same low-level hook records key combinations and recognizes two-key chords. */
 static LRESULT CALLBACK rec_proc(int code, WPARAM wp, LPARAM lp) {
     if (code != HC_ACTION) return CallNextHookEx(rec_hook, code, wp, lp);
 
@@ -413,10 +419,9 @@ static LRESULT CALLBACK rec_proc(int code, WPARAM wp, LPARAM lp) {
             PostMessageW(g_hwnd, WM_REC_KEY, (WPARAM)capture_first_key,
                          (LPARAM)MAKELONG(0, (WORD)capture_first_mods));
         }
-        return 1; /* Keep capture keystrokes from reaching other applications. */
+        return 1;
     }
 
-    /* RegisterHotKey cannot express two ordinary keys (for example F + J). */
     if (down) {
         UINT md = current_modifiers();
         for (int i = 0; i < 4; i++) {
@@ -1415,6 +1420,8 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, PWSTR args, int show) {
 
     load_settings();
     startup_on = get_startup();
+    /* Re-point the entry in case the exe was moved or renamed since it was enabled. */
+    if (startup_on) set_startup(TRUE);
 
     title_font = CreateFontW(-S(20), 0, 0, 0, FW_SEMIBOLD, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI");
     bar_font   = CreateFontW(-S(15), 0, 0, 0, FW_SEMIBOLD, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI");
